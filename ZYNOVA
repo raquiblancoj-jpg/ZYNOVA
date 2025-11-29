@@ -1,0 +1,858 @@
+zynova/
+├─ backend/
+├─ frontend/
+├─ docker-compose.yml
+├─ README.md
+```
+
+## backend/package.json
+
+```json
+{
+  "name": "zynova-backend",
+  "version": "1.0.0",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "dev": "nodemon src/index.js",
+    "test": "jest"
+  },
+  "dependencies": {
+    "aws-sdk": "^2.1360.0",
+    "bcrypt": "^5.1.0",
+    "body-parser": "^1.20.2",
+    "cors": "^2.8.5",
+    "csurf": "^1.11.0",
+    "dotenv": "^16.3.1",
+    "express": "^4.18.2",
+    "express-rate-limit": "^6.8.0",
+    "helmet": "^7.0.0",
+    "jsonwebtoken": "^9.0.0",
+    "multer": "^1.4.5-lts.1",
+    "nodemailer": "^6.9.4",
+    "pg": "^8.11.1",
+    "uuid": "^9.0.0"
+  },
+  "devDependencies": {
+    "jest": "^29.6.1",
+    "supertest": "^6.4.4",
+    "nodemon": "^3.0.1"
+  }
+}
+```
+
+---
+
+## backend/.env.example
+
+```
+PORT=4000
+DATABASE_URL=postgres://postgres:postgres@db:5432/zynova
+JWT_SECRET=change_this_secret
+SALT_ROUNDS=12
+S3_ENABLED=false
+S3_BUCKET=zynova-bucket
+S3_REGION=us-east-1
+S3_ACCESS_KEY=AKIA...
+S3_SECRET_KEY=...
+EMAIL_HOST=smtp.example.com
+EMAIL_PORT=587
+EMAIL_USER=you@example.com
+EMAIL_PASS=secret
+DEFAULT_USER_QUOTA_BYTES=5368709120
+FRONTEND_URL=http://localhost:3000
+```
+
+---
+
+## backend/src/models/init.sql
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
+
+CREATE TABLE IF NOT EXISTS users (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  email TEXT UNIQUE NOT NULL,
+  password_hash TEXT NOT NULL,
+  is_admin BOOLEAN DEFAULT FALSE,
+  quota_bytes BIGINT DEFAULT 5368709120,
+  used_bytes BIGINT DEFAULT 0,
+  created_at TIMESTAMP DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS pages (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID REFERENCES users(id) ON DELETE CASCADE,
+  code TEXT UNIQUE NOT NULL,
+  title TEXT DEFAULT 'Mi página ZYNOVA',
+  description TEXT,
+  cover_url TEXT,
+  is_public BOOLEAN DEFAULT true,
+  password_protected BOOLEAN DEFAULT false,
+  password_hash TEXT NULL,
+  can_generate_codes BOOLEAN DEFAULT true,
+  created_at TIMESTAMP DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS files (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID REFERENCES users(id) ON DELETE CASCADE,
+  page_id UUID REFERENCES pages(id) ON DELETE SET NULL,
+  filename TEXT NOT NULL,
+  mime TEXT,
+  size BIGINT,
+  storage_key TEXT NOT NULL,
+  is_public BOOLEAN DEFAULT false,
+  download_token TEXT NULL,
+  download_expires TIMESTAMP NULL,
+  created_at TIMESTAMP DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS codes (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID REFERENCES users(id) ON DELETE CASCADE,
+  code TEXT UNIQUE NOT NULL,
+  page_id UUID REFERENCES pages(id) ON DELETE CASCADE,
+  allow_generate BOOLEAN DEFAULT false,
+  created_at TIMESTAMP DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS activity (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NULL,
+  type TEXT NOT NULL,
+  detail JSONB NULL,
+  created_at TIMESTAMP DEFAULT now()
+);
+```
+
+---
+
+## backend/src/db.js
+
+```js
+const { Pool } = require('pg');
+require('dotenv').config();
+
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+
+module.exports = {
+  query: (text, params) => pool.query(text, params),
+  pool
+};
+```
+
+---
+
+## backend/src/config.js
+
+```js
+require('dotenv').config();
+
+module.exports = {
+  port: process.env.PORT || 4000,
+  jwtSecret: process.env.JWT_SECRET || 'change_me',
+  saltRounds: parseInt(process.env.SALT_ROUNDS || '12', 10),
+  s3: {
+    enabled: process.env.S3_ENABLED === 'true',
+    bucket: process.env.S3_BUCKET,
+    region: process.env.S3_REGION,
+    accessKey: process.env.S3_ACCESS_KEY,
+    secretKey: process.env.S3_SECRET_KEY
+  },
+  frontendUrl: process.env.FRONTEND_URL || 'http://localhost:3000',
+  defaultQuota: parseInt(process.env.DEFAULT_USER_QUOTA_BYTES || '5368709120', 10)
+};
+```
+
+---
+
+## backend/src/utils/codes.js
+
+```js
+const crypto = require('crypto');
+
+function generateCode(len = 12) {
+  return crypto.randomBytes(Math.ceil(len/2)).toString('hex').slice(0, len);
+}
+
+module.exports = { generateCode };
+```
+
+---
+
+## backend/src/services/storage.js
+
+```js
+const fs = require('fs');
+const path = require('path');
+const AWS = require('aws-sdk');
+const { s3 } = require('../config');
+
+const localBase = path.join(__dirname, '..', '..', 'uploads');
+if (!fs.existsSync(localBase)) fs.mkdirSync(localBase, { recursive: true });
+
+let s3client = null;
+if (s3.enabled) {
+  s3client = new AWS.S3({
+    accessKeyId: s3.accessKey,
+    secretAccessKey: s3.secretKey,
+    region: s3.region
+  });
+}
+
+async function storeLocal(fileBuffer, key, mimetype) {
+  const p = path.join(localBase, key);
+  const dir = path.dirname(p);
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  await fs.promises.writeFile(p, fileBuffer);
+  return { url: `/uploads/${key}`, key };
+}
+
+async function upload(file, key) {
+  if (s3.enabled && s3client) {
+    const params = { Bucket: s3.bucket, Key: key, Body: file.buffer, ContentType: file.mimetype };
+    await s3client.putObject(params).promise();
+    const url = `https://${s3.bucket}.s3.${s3.region}.amazonaws.com/${key}`;
+    return { url, key };
+  }
+  return storeLocal(file.buffer, key, file.mimetype);
+}
+
+module.exports = { upload };
+```
+
+---
+
+## backend/src/middlewares/auth.js
+
+```js
+const jwt = require('jsonwebtoken');
+const { jwtSecret } = require('../config');
+const db = require('../db');
+
+async function authMiddleware(req, res, next) {
+  const auth = req.headers.authorization;
+  if (!auth) return res.status(401).json({ error: 'no token' });
+  const parts = auth.split(' ');
+  if (parts.length !== 2) return res.status(401).json({ error: 'invalid token' });
+  const token = parts[1];
+  try {
+    const payload = jwt.verify(token, jwtSecret);
+    const r = await db.query('SELECT id, email, is_admin, quota_bytes, used_bytes FROM users WHERE id=$1', [payload.sub]);
+    if (r.rows.length === 0) return res.status(401).json({ error: 'user not found' });
+    req.user = r.rows[0];
+    next();
+  } catch (err) {
+    return res.status(401).json({ error: 'invalid token' });
+  }
+}
+
+module.exports = { authMiddleware };
+```
+
+---
+
+## backend/src/routes/auth.js
+
+```js
+const express = require('express');
+const bcrypt = require('bcrypt');
+const jwt = require('jsonwebtoken');
+const db = require('../db');
+const { generateCode } = require('../utils/codes');
+const { jwtSecret, saltRounds, defaultQuota, frontendUrl } = require('../config');
+const router = express.Router();
+
+router.post('/register', async (req, res) => {
+  const { email, password } = req.body;
+  if (!email || !password) return res.status(400).json({ error: 'missing' });
+  const ph = await bcrypt.hash(password, saltRounds);
+  const client = await db.pool.connect();
+  try {
+    await client.query('BEGIN');
+    const u = await client.query('INSERT INTO users(email, password_hash, quota_bytes) VALUES($1,$2,$3) RETURNING id,email', [email, ph, defaultQuota]);
+    const code = generateCode(12);
+    const page = await client.query('INSERT INTO pages(user_id, code) VALUES($1,$2) RETURNING id,code', [u.rows[0].id, code]);
+    await client.query('INSERT INTO codes(user_id, code, page_id, allow_generate) VALUES($1,$2,$3,$4)', [u.rows[0].id, code, page.rows[0].id, true]);
+    await client.query('COMMIT');
+    const token = jwt.sign({ sub: u.rows[0].id }, jwtSecret, { expiresIn: '7d' });
+    res.json({ token, user: u.rows[0], initial_code: code });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    console.error(err);
+    res.status(500).json({ error: 'db' });
+  } finally {
+    client.release();
+  }
+});
+
+router.post('/login', async (req, res) => {
+  const { email, password } = req.body;
+  const r = await db.query('SELECT id,password_hash,email FROM users WHERE email=$1', [email]);
+  if (r.rows.length === 0) return res.status(400).json({ error: 'invalid' });
+  const ok = await bcrypt.compare(password, r.rows[0].password_hash);
+  if (!ok) return res.status(400).json({ error: 'invalid' });
+  const token = jwt.sign({ sub: r.rows[0].id }, jwtSecret, { expiresIn: '7d' });
+  res.json({ token, user: { id: r.rows[0].id, email: r.rows[0].email } });
+});
+
+router.post('/password/request-reset', async (req, res) => {
+  const { email } = req.body;
+  const r = await db.query('SELECT id FROM users WHERE email=$1', [email]);
+  if (r.rows.length === 0) return res.json({ ok: true });
+  const token = generateCode(32);
+  await db.query("INSERT INTO activity(user_id, type, detail) VALUES($1,$2,$3)", [r.rows[0].id, 'pw_reset', { token }]);
+  // En producción: enviar correo con enlace `${frontendUrl}/reset?token=${token}`
+  res.json({ ok: true });
+});
+
+router.post('/password/reset', async (req, res) => {
+  const { token, newPassword } = req.body;
+  const r = await db.query("SELECT user_id FROM activity WHERE type='pw_reset' AND detail->>'token'=$1 ORDER BY created_at DESC LIMIT 1", [token]);
+  if (r.rows.length === 0) return res.status(400).json({ error: 'invalid' });
+  const ph = await bcrypt.hash(newPassword, saltRounds);
+  await db.query('UPDATE users SET password_hash=$1 WHERE id=$2', [ph, r.rows[0].user_id]);
+  res.json({ ok: true });
+});
+
+module.exports = router;
+```
+
+---
+
+## backend/src/routes/pages.js
+
+```js
+const express = require('express');
+const db = require('../db');
+const { generateCode } = require('../utils/codes');
+const { authMiddleware } = require('../middlewares/auth');
+const router = express.Router();
+
+router.get('/view/:code', async (req, res) => {
+  const { code } = req.params;
+  const r = await db.query('SELECT p.*, u.email as owner_email FROM pages p JOIN users u ON p.user_id=u.id WHERE p.code=$1', [code]);
+  if (r.rows.length === 0) return res.status(404).json({ error: 'not found' });
+  const page = r.rows[0];
+  res.json({ page });
+});
+
+router.post('/generate', authMiddleware, async (req, res) => {
+  const { title, description, cover_url, allow_generate } = req.body;
+  const r = await db.query('SELECT COUNT(1) FROM codes WHERE user_id=$1 AND allow_generate=true', [req.user.id]);
+  if (r.rows[0].count === '0') return res.status(403).json({ error: 'no permission to generate' });
+  const code = generateCode(12);
+  const page = await db.query('INSERT INTO pages(user_id, code, title, description, cover_url) VALUES($1,$2,$3,$4,$5) RETURNING *', [req.user.id, code, title || 'Mi pagina', description || '', cover_url || null]);
+  await db.query('INSERT INTO codes(user_id, code, page_id, allow_generate) VALUES($1,$2,$3,$4)', [req.user.id, code, page.rows[0].id, allow_generate ? true : false]);
+  await db.query("INSERT INTO activity(user_id,type,detail) VALUES($1,'code_generated',$2)", [req.user.id, { code }]);
+  res.json({ page: page.rows[0] });
+});
+
+router.get('/mine', authMiddleware, async (req, res) => {
+  const r = await db.query('SELECT * FROM pages WHERE user_id=$1', [req.user.id]);
+  res.json({ pages: r.rows });
+});
+
+module.exports = router;
+```
+
+---
+
+## backend/src/routes/files.js
+
+```js
+const express = require('express');
+const multer = require('multer');
+const db = require('../db');
+const { authMiddleware } = require('../middlewares/auth');
+const { upload } = require('../services/storage');
+
+const uploadMiddleware = multer({ limits: { fileSize: 1024 * 1024 * 1024 * 2 } });
+
+const router = express.Router();
+
+router.post('/upload', authMiddleware, uploadMiddleware.single('file'), async (req, res) => {
+  const file = req.file;
+  if (!file) return res.status(400).json({ error: 'no file' });
+  if (!file.mimetype) return res.status(400).json({ error: 'invalid mime' });
+  const key = `${req.user.id}/${Date.now()}-${file.originalname}`.replace(/[^a-zA-Z0-9.\-_/]/g,'_');
+  const s = await upload(file, key);
+  const f = await db.query('INSERT INTO files(user_id,filename,mime,size,storage_key,is_public) VALUES($1,$2,$3,$4,$5,$6) RETURNING *',
+    [req.user.id, file.originalname, file.mimetype, file.size, s.key, false]);
+  await db.query("INSERT INTO activity(user_id,type,detail) VALUES($1,'upload',$2)", [req.user.id, { file_id: f.rows[0].id, name: f.rows[0].filename }]);
+  res.json({ file: f.rows[0], url: s.url });
+});
+
+router.get('/mine', authMiddleware, async (req, res) => {
+  const r = await db.query('SELECT * FROM files WHERE user_id=$1 ORDER BY created_at DESC', [req.user.id]);
+  res.json({ files: r.rows });
+});
+
+module.exports = router;
+```
+
+---
+
+## backend/src/routes/admin.js
+
+```js
+const express = require('express');
+const { authMiddleware } = require('../middlewares/auth');
+const db = require('../db');
+const router = express.Router();
+
+async function requireAdmin(req, res, next) {
+  if (!req.user || !req.user.is_admin) return res.status(403).json({ error: 'forbidden' });
+  next();
+}
+
+router.get('/stats', authMiddleware, requireAdmin, async (req, res) => {
+  const users = await db.query('SELECT id,email,used_bytes,quota_bytes,created_at FROM users ORDER BY created_at DESC');
+  const usage = await db.query('SELECT COUNT(1) as files, SUM(size) as total_bytes FROM files');
+  res.json({ users: users.rows, usage: usage.rows[0] });
+});
+
+router.post('/block-user', authMiddleware, requireAdmin, async (req, res) => {
+  const { userId } = req.body;
+  await db.query('UPDATE users SET password_hash=$1 WHERE id=$2', ['blocked', userId]);
+  res.json({ ok: true });
+});
+
+module.exports = router;
+```
+
+---
+
+## backend/src/index.js
+
+```js
+require('dotenv').config();
+const express = require('express');
+const bodyParser = require('body-parser');
+const cors = require('cors');
+const rateLimit = require('express-rate-limit');
+const helmet = require('helmet');
+const db = require('./db');
+const fs = require('fs');
+const path = require('path');
+
+const { port } = require('./config');
+const authRoutes = require('./routes/auth');
+const pageRoutes = require('./routes/pages');
+const fileRoutes = require('./routes/files');
+const adminRoutes = require('./routes/admin');
+
+const app = express();
+app.use(helmet());
+app.use(bodyParser.json());
+app.use(cors({ origin: process.env.FRONTEND_URL || '*' }));
+
+const limiter = rateLimit({ windowMs: 15*60*1000, max: 200 });
+app.use(limiter);
+
+app.use('/api/auth', authRoutes);
+app.use('/api/pages', pageRoutes);
+app.use('/api/files', fileRoutes);
+app.use('/api/admin', adminRoutes);
+
+const uploadsDir = path.join(__dirname, '..', 'uploads');
+if (fs.existsSync(uploadsDir)) app.use('/uploads', express.static(uploadsDir));
+
+(async function initDb(){
+  try {
+    const sql = fs.readFileSync(path.join(__dirname,'models','init.sql'), 'utf8');
+    await db.query(sql);
+    console.log('DB initialized');
+  } catch(err){ console.error('DB init error', err); }
+})();
+
+app.listen(port, ()=>{
+  console.log('ZYNOVA backend listening on', port);
+});
+```
+
+---
+
+## frontend/package.json
+
+```json
+{
+  "name": "zynova-frontend",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "react": "^18.2.0",
+    "react-dom": "^18.2.0",
+    "react-router-dom": "^6.18.0"
+  },
+  "devDependencies": {
+    "vite": "^5.0.0"
+  }
+}
+```
+
+---
+
+## frontend/vite.config.js
+
+```js
+import { defineConfig } from 'vite'
+import react from '@vitejs/plugin-react'
+
+export default defineConfig({
+  plugins: [react()],
+  server: { port: 5173 }
+})
+```
+
+---
+
+## frontend/index.html
+
+```html
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ZYNOVA</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.jsx"></script>
+  </body>
+</html>
+```
+
+---
+
+## frontend/src/main.jsx
+
+```jsx
+import React from 'react'
+import { createRoot } from 'react-dom/client'
+import { BrowserRouter, Routes, Route } from 'react-router-dom'
+import App from './App'
+import Login from './pages/Login'
+import Register from './pages/Register'
+import Dashboard from './pages/Dashboard'
+import PageView from './pages/PageView'
+
+createRoot(document.getElementById('root')).render(
+  <BrowserRouter>
+    <Routes>
+      <Route path='/' element={<App/>} />
+      <Route path='/login' element={<Login/>} />
+      <Route path='/register' element={<Register/>} />
+      <Route path='/dashboard' element={<Dashboard/>} />
+      <Route path='/p/:code' element={<PageView/>} />
+    </Routes>
+  </BrowserRouter>
+)
+```
+
+---
+
+## frontend/src/App.jsx
+
+```jsx
+import React from 'react'
+import { Link } from 'react-router-dom'
+export default function App(){
+  return <div style={{padding:20}}>
+    <h1>ZYNOVA</h1>
+    <p><Link to='/register'>Registrarse</Link> | <Link to='/login'>Ingresar</Link></p>
+  </div>
+}
+```
+
+---
+
+## frontend/src/services/api.js
+
+```js
+const API = import.meta.env.VITE_API_URL || 'http://localhost:4000/api';
+
+export async function post(path, body, token){
+  const res = await fetch(API+path, { method: 'POST', headers: { 'Content-Type':'application/json', ...(token?{Authorization:'Bearer '+token}: {}) }, body: JSON.stringify(body) });
+  return await res.json();
+}
+
+export async function get(path, token){
+  const res = await fetch(API+path, { headers: { ...(token?{Authorization:'Bearer '+token}: {}) } });
+  return await res.json();
+}
+```
+
+---
+
+## frontend/src/pages/Register.jsx
+
+```jsx
+import React, { useState } from 'react'
+import { post } from '../services/api'
+import { useNavigate } from 'react-router-dom'
+
+export default function Register(){
+  const [email,setEmail]=useState('');
+  const [pw,setPw]=useState('');
+  const nav = useNavigate();
+  async function submit(e){
+    e.preventDefault();
+    const r = await post('/auth/register', { email, password: pw });
+    if (r.token) {
+      localStorage.setItem('token', r.token);
+      nav('/dashboard');
+    } else alert('Error');
+  }
+  return <form onSubmit={submit} style={{padding:20}}>
+    <h2>Registro ZYNOVA</h2>
+    <input value={email} onChange={e=>setEmail(e.target.value)} placeholder='email' />
+    <br />
+    <input value={pw} onChange={e=>setPw(e.target.value)} placeholder='contraseña' type='password' />
+    <br />
+    <button>Registrar</button>
+  </form>
+}
+```
+
+---
+
+## frontend/src/pages/Login.jsx
+
+```jsx
+import React, { useState } from 'react'
+import { post } from '../services/api'
+import { useNavigate } from 'react-router-dom'
+export default function Login(){
+  const [email,setEmail]=useState('');
+  const [pw,setPw]=useState('');
+  const nav = useNavigate();
+  async function submit(e){
+    e.preventDefault();
+    const r = await post('/auth/login', { email, password: pw });
+    if (r.token) { localStorage.setItem('token', r.token); nav('/dashboard'); }
+    else alert('Credenciales inválidas');
+  }
+  return <form onSubmit={submit} style={{padding:20}}><h2>Login</h2><input value={email} onChange={e=>setEmail(e.target.value)} placeholder='email' /><br/><input value={pw} onChange={e=>setPw(e.target.value)} placeholder='contraseña' type='password' /><br/><button>Ingresar</button></form>
+}
+```
+
+---
+
+## frontend/src/components/FileUploader.jsx
+
+```jsx
+import React, { useState } from 'react'
+
+export default function FileUploader({ token }){
+  const [file, setFile] = useState(null);
+  const [progress, setProgress] = useState(0);
+  async function upload() {
+    if (!file) return;
+    const fd = new FormData();
+    fd.append('file', file);
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', (import.meta.env.VITE_API_URL||'http://localhost:4000') + '/api/files/upload');
+    xhr.setRequestHeader('Authorization','Bearer '+token);
+    xhr.upload.onprogress = (e)=>{ if(e.lengthComputable) setProgress(Math.round(100*e.loaded/e.total)); }
+    xhr.onload = ()=>{ if(xhr.status===200) alert('Subido'); else alert('Error: '+xhr.responseText); }
+    xhr.send(fd);
+  }
+  return <div>
+    <input type='file' onChange={e=>setFile(e.target.files[0])} />
+    <button onClick={upload}>Subir</button>
+    <div>Progreso: {progress}%</div>
+  </div>
+}
+```
+
+---
+
+## frontend/src/pages/Dashboard.jsx
+
+```jsx
+import React, { useEffect, useState } from 'react'
+import { get } from '../services/api'
+import FileUploader from '../components/FileUploader'
+
+export default function Dashboard(){
+  const token = localStorage.getItem('token');
+  const [pages, setPages] = useState([]);
+  const [files, setFiles] = useState([]);
+  useEffect(()=>{ (async ()=>{ const r = await get('/pages/mine', token); setPages(r.pages||[]); const f = await get('/files/mine', token); setFiles(f.files||[]); })() },[]);
+  return <div style={{padding:20}}>
+    <h2>Dashboard ZYNOVA</h2>
+    <FileUploader token={token} />
+    <h3>Mis páginas</h3>
+    <ul>{pages.map(p=> <li key={p.id}>{p.code} — {p.title}</li>)}</ul>
+    <h3>Mis archivos</h3>
+    <ul>{files.map(f=> <li key={f.id}>{f.filename} — {Math.round(f.size/1024)} KB</li>)}</ul>
+  </div>
+}
+```
+
+---
+
+## frontend/src/pages/PageView.jsx
+
+```jsx
+import React, { useEffect, useState } from 'react'
+import { useParams } from 'react-router-dom'
+import { get } from '../services/api'
+
+export default function PageView(){
+  const { code } = useParams();
+  const [page, setPage] = useState(null);
+  useEffect(()=>{ (async ()=>{ const r = await fetch((import.meta.env.VITE_API_URL||'http://localhost:4000') + '/pages/view/'+code).then(res=>res.json()); setPage(r.page); })() },[]);
+  if(!page) return <div>Cargando...</div>;
+  return <div style={{padding:20}}>
+    <h2>{page.title}</h2>
+    <p>{page.description}</p>
+    <p>Propietario: {page.owner_email}</p>
+  </div>
+}
+```
+
+---
+
+## docker-compose.yml
+
+```yaml
+version: '3.8'
+services:
+  db:
+    image: postgres:15
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: zynova
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    ports:
+      - '5432:5432'
+  backend:
+    build: ./backend
+    env_file: ./backend/.env.example
+    depends_on:
+      - db
+    volumes:
+      - ./backend/uploads:/usr/src/app/uploads
+    ports:
+      - '4000:4000'
+  frontend:
+    build: ./frontend
+    ports:
+      - '3000:5173'
+volumes:
+  db-data:
+```
+
+---
+
+## backend/Dockerfile
+
+```dockerfile
+FROM node:20-alpine
+WORKDIR /usr/src/app
+COPY package.json package-lock.json* ./
+RUN npm ci --only=production
+COPY . .
+EXPOSE 4000
+CMD ["node","src/index.js"]
+```
+
+---
+
+## frontend/Dockerfile
+
+```dockerfile
+FROM node:20-alpine as build
+WORKDIR /app
+COPY package.json package-lock.json* ./
+RUN npm ci
+COPY . .
+RUN npm run build
+
+FROM nginx:alpine
+COPY --from=build /app/dist /usr/share/nginx/html
+EXPOSE 80
+CMD ["nginx","-g","daemon off;"]
+```
+
+---
+
+## README.md
+
+```markdown
+# ZYNOVA
+Aplicación para alojar archivos — código listo para copiar/pegar.
+
+## Pasos rápidos (con Docker)
+1. Copia la carpeta `zynova` a tu máquina.
+2. En `zynova/backend` crea `.env` a partir de `.env.example` y ajusta variables.
+3. Ejecuta `docker-compose up --build` en la raíz (`zynova/`).
+4. Frontend: http://localhost:3000  Backend: http://localhost:4000
+
+## Ejecutar sin Docker
+### Backend
+1. `cd backend`
+2. `npm install`
+3. Copiar `.env.example` a `.env` y editar.
+4. `npm run dev` (requiere nodemon) o `node src/index.js`.
+
+### Frontend
+1. `cd frontend`
+2. `npm install`
+3. `npm run dev`
+
+## Inicializar la base de datos
+El backend ejecuta `src/models/init.sql` al iniciarse. Alternativamente, ejecutar manualmente el SQL en Postgres.
+
+## Pruebas
+- Backend: `npm test` (configurar DB de pruebas antes).
+
+## Ejemplos de requests
+- Registro:
+```
+
+curl -X POST [http://localhost:4000/api/auth/register](http://localhost:4000/api/auth/register) -H 'Content-Type: application/json' -d '{"email":"[a@b.com](mailto:a@b.com)","password":"secret"}'
+
+```
+- Login:
+```
+
+curl -X POST [http://localhost:4000/api/auth/login](http://localhost:4000/api/auth/login) -H 'Content-Type: application/json' -d '{"email":"[a@b.com](mailto:a@b.com)","password":"secret"}'
+
+```
+- Subir archivo (con token):
+```
+
+curl -X POST [http://localhost:4000/api/files/upload](http://localhost:4000/api/files/upload) -H 'Authorization: Bearer <TOKEN>' -F "file=@/path/to/file"
+
+```
+
+## Notas de producción
+- Configura S3 y activa `S3_ENABLED=true`.
+- Usa HTTPS, CDN y un servicio de correo real.
+- Añade escaneo antivirus (ClamAV) y validación MIME más estricta.
+```
+
+---
+
+## Siguientes pasos que puedo hacer por ti
+
+* Generar un ZIP con todo el proyecto listo para descargar.
+* Añadir tests completos (Jest + supertest) y CI (GitHub Actions).
+* Convertir a TypeScript.
+* Preparar un `Dockerfile` optimizado y un `nginx` reverse-proxy con SSL.
+
+---
+
+**Listo:** todos los archivos principales y las instrucciones están en este documento. Copia y pega en tu editor y la app se llamará **ZYNOVA**. Si quieres que cree el ZIP ahora para descargar directamente, dime y lo preparo.
